@@ -2181,6 +2181,20 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {77, 64, 20, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 65537, 1, 1}));
 
+    for (const auto kvt : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+        for (int kv : { 4096, 8192, 12288, 16384, 32768, 65536, }) {
+            for (int hs : { 64, 128, 256, 576, }) {
+                const int  hsv    = hs == 576 ? 512 : hs;
+                const bool v_view = hs == 576;
+                for (int nh : { 8, 16, }) {
+                    for (int nr : { 1, 4, 8, }) {
+                        test_cases.emplace_back(new test_flash_attn_ext(hs, hsv, nh, {nr, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, kvt, kvt, {0, 1, 2, 3}, true, v_view));
+                    }
+                }
+            }
+        }
+    }
+
     // Qwen3-VL-8B https://github.com/ggml-org/llama.cpp/issues/17012
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 16, {1, 1}, 5776, 5776, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // Same non-causal vision-encoder shape for the other head size padded in-kernel by the CUDA MMA kernels

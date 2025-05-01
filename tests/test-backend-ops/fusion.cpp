@@ -3280,6 +3280,11 @@ struct test_moe_down_sum : public test_case {
         return 5e-4;
     }
 
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * k * n_used * n;
+    }
+
     test_moe_down_sum(ggml_type type = GGML_TYPE_Q4_K, int n_mats = 32, int n_used = 8, int64_t m = 256, int64_t k = 512,
                       int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0)
         : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout) {}
@@ -3931,6 +3936,7 @@ struct test_mul_mat_fusion : public test_case {
     const bool skip; // set some ids to a negative value (only for use_id)
     const ggml_type type_b; // type of the input
     const ggml_type type_dst; // type of the mat-mul results
+    const bool fuse_gate_up;
 
     enum gate_up_variant { NORMAL, GATE_OUTPUT, MERGED_GATE_READER, GATE_ONLY, MERGED_GATE_ONLY, GATE_AS_SCALE, ZERO_EXPERT_STRIDE };
     struct gate_up_options {
@@ -3947,9 +3953,9 @@ struct test_mul_mat_fusion : public test_case {
     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t m, int64_t n, int64_t k,
                         bool use_id = false, int n_mats = 1, int n_used = 1, bool b = false, bool with_bias = false, bool with_gate = true,
                         bool with_lane_scale = false, std::array<int64_t, 2> batch_dims = {4, 2}, bool skip = false,
-                        ggml_type type_b = GGML_TYPE_F32, ggml_type type_dst = GGML_TYPE_F32)
+                        ggml_type type_b = GGML_TYPE_F32, ggml_type type_dst = GGML_TYPE_F32, bool gate_up_only = false, bool fuse_gate_up = false)
     : type(type), glu_op(op), m(m), n(n), k(k), use_id(use_id), n_mats(n_mats), n_used(n_used), b(b), with_bias(with_bias),
-        with_gate(with_gate), with_lane_scale(with_lane_scale), batch_dims(batch_dims), skip(skip), type_b(type_b), type_dst(type_dst) {
+        with_gate(with_gate), with_lane_scale(with_lane_scale), batch_dims(batch_dims), skip(skip), type_b(type_b), type_dst(type_dst), fuse_gate_up(fuse_gate_up), gate_up_only(gate_up_only) {
         if (use_id) {
             GGML_ASSERT(n_used <= n_mats);
         }
@@ -3974,6 +3980,9 @@ struct test_mul_mat_fusion : public test_case {
         if (gate_up_only) {
             s += ",gate_up_only=1," + VARS_TO_STR2(scale, variant);
         }
+        if (fuse_gate_up) {
+            s += ",fuse_gate_up=true";
+        }
         return s;
     }
 
@@ -3986,6 +3995,16 @@ struct test_mul_mat_fusion : public test_case {
     bool use_weight_context() override { return !gate_up_only && use_id && (with_lane_scale || ggml_needs_scale(type)); }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        // the mul_mat(s) dominate the graph; gate and up columns are counted together
+        const int64_t n_cols = with_gate ? 2*n : n;
+        if (use_id) {
+            return 2 * m * k * n_cols * n_used;
+        }
+        return 2 * m * k * n_cols * batch_dims[0] * batch_dims[1];
+    }
 
     ggml_tensor * build_gate(ggml_context * ctx, ggml_tensor * ffn_gate, ggml_tensor * ffn_up) {
         ggml_tensor * out = nullptr;
@@ -4067,10 +4086,18 @@ struct test_mul_mat_fusion : public test_case {
 
         ggml_tensor * gate = nullptr;
         ggml_tensor * up;
-        if (variant == MERGED_GATE_READER || variant == MERGED_GATE_ONLY) {
+        if (fuse_gate_up || variant == MERGED_GATE_READER || variant == MERGED_GATE_ONLY) {
+            if (fuse_gate_up) {
+                GGML_ASSERT(with_gate && !with_bias && !with_lane_scale && !ggml_needs_scale(type));
+            }
             ggml_tensor * gu = project(weights(2 * n));
-            gate = ggml_view_3d(ctx, gu, n, n_used, m, gu->nb[1], gu->nb[2], 0);
-            up   = ggml_view_3d(ctx, gu, n, n_used, m, gu->nb[1], gu->nb[2], n * gu->nb[0]);
+            if (use_id) {
+                gate = ggml_view_3d(ctx, gu, n, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+                up   = ggml_view_3d(ctx, gu, n, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], n * gu->nb[0]);
+            } else {
+                gate = ggml_view_4d(ctx, gu, n, m, batch_dims[0], batch_dims[1], gu->nb[1], gu->nb[2], gu->nb[3], 0);
+                up   = ggml_view_4d(ctx, gu, n, m, batch_dims[0], batch_dims[1], gu->nb[1], gu->nb[2], gu->nb[3], n * gu->nb[0]);
+            }
         } else {
             ggml_tensor * gate_w = with_gate ? weights(n) : nullptr;
             ggml_tensor * up_w = weights(n);
@@ -5194,6 +5221,86 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_rms_norm_mul_rope({4096, n_tokens, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NORMAL, true, false));
         test_cases.emplace_back(new test_rms_norm_mul_rope({128, 32, n_tokens, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX));
         test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, n_tokens, 1}, 1e-6f, false, true, true, GGML_ROPE_TYPE_NEOX));
+    }
+
+    static const ggml_type target_types[] = {
+        GGML_TYPE_Q8_0,
+        GGML_TYPE_MXFP4,
+        GGML_TYPE_Q1_0, GGML_TYPE_Q2_0,
+        GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+        GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+        GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+        GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
+        GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+    };
+
+    const auto perf_ffn = getenv("PERF_FFN");
+    if (!perf_ffn || perf_ffn == std::string_view("qwen3.5-27b")) {
+        for (int bs : {1, 2, 512}) {
+            for (ggml_type type_a : target_types) {
+                for (ggml_type type_b : {GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
+                        bs, 17408, 5120, false, 1, 1, false, false, true, false, {1, 1}, false, type_b, type_b, true, false));
+                }
+            }
+        }
+    }
+    if (!perf_ffn || perf_ffn == std::string_view("qwen3.5-35b")) {
+        for (int bs : {1, 2, 512}) {
+            for (ggml_type type_a : target_types) {
+                for (ggml_type type_b : {GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 256, 8, true, 512, bs, 2048, 1));
+                    test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 256, 8, false, 512, bs, 2048, 1));
+                    test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
+                        bs, 512, 2048, true, 256, 8, true, false, true, false, {1, 1}, false, type_b, type_b, true, true));
+                    test_cases.emplace_back(new test_moe_down_sum(type_a, 256, 8, 2048, 512, 0, bs));
+                }
+            }
+        }
+    }
+    if (!perf_ffn || perf_ffn == std::string_view("qwen3.5-122b")) {
+        for (int bs : {1, 2, 512}) {
+            for (ggml_type type_a : target_types) {
+                for (ggml_type type_b : {GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 256, 8, false, 1024, bs, 3072, 1));
+                    test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
+                        bs, 1024, 3072, true, 256, 8, true, false, true, false, {1, 1}, false, type_b, type_b, true, true));
+                }
+            }
+        }
+    }
+    if (!perf_ffn || perf_ffn == std::string_view("qwen3.5-397b")) {
+        for (int bs : {1, 2, 512}) {
+            for (ggml_type type_a : target_types) {
+                for (ggml_type type_b : {GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 512, 10, false, 1024, bs, 4096, 1));
+                    test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
+                        bs, 1024, 4096, true, 512, 10, true, false, true, false, {1, 1}, false, type_b, type_b, true, true));
+                }
+            }
+        }
+    }
+    if (!perf_ffn || perf_ffn == std::string_view("minimax-m2")) {
+        for (int bs : {1, 2, 512}) {
+            for (ggml_type type_a : target_types) {
+                for (ggml_type type_b : {GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 256, 8, false, 1536, bs, 3072, 1));
+                    test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
+                        bs, 1536, 3072, true, 256, 8, true, false, true, false, {1, 1}, false, type_b, type_b, true, false));
+                }
+            }
+        }
+    }
+    if (!perf_ffn || perf_ffn == std::string_view("deepseek-v4-flash")) {
+        for (int bs : {1, 2, 512}) {
+            for (ggml_type type_a : target_types) {
+                for (ggml_type type_b : {GGML_TYPE_F32}) {
+                    test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 256, 6, false, 2048, bs, 4096, 1));
+                    test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
+                        bs, 2048, 4096, true, 256, 6, true, false, true, false, {1, 1}, false, type_b, type_b, true, false));
+                }
+            }
+        }
     }
 
     // SNAKE activation fusion at BigVGAN scale (T=7680 = 24 kHz x 320 ms, C=192)

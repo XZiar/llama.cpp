@@ -148,7 +148,7 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
             };
 
             const size_t min_blocks_per_thread = 1;
-            const size_t n_quant_threads = std::min<size_t>(std::max<size_t>(N_THREADS/2, 1),
+            const size_t n_quant_threads = std::min<size_t>(std::max<size_t>(N_THREADS, 1),
                                                             std::max<size_t>(1, n_blocks / min_blocks_per_thread));
 
             if (n_quant_threads == 1) {
@@ -1451,6 +1451,8 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
     // build graph
     ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
     ggml_build_forward_expand(gf, out);
+    const int graph_n_nodes = ggml_graph_n_nodes(gf);
+    GGML_ASSERT(graph_n_nodes > 0);
 
     // warmup run
     ggml_status status = ggml_backend_graph_compute(backend, gf);
@@ -1468,19 +1470,30 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
         const uint64_t target_flops_cpu =   8ULL * GFLOP;
         const uint64_t target_flops_gpu = 100ULL * GFLOP;
         uint64_t target_flops = is_cpu ? target_flops_cpu : target_flops_gpu;
-        n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_flops / op_flops(out)) + 1;
+        n_runs = (int)std::min<int64_t>((ggml_graph_size(gf) - graph_n_nodes) / graph_n_nodes, target_flops / op_flops(out)) + 1;
     } else {
         // based on memory size
         const size_t GB = 1ULL << 30;
         const size_t target_size_cpu =  8 * GB;
         const size_t target_size_gpu = 32 * GB;
         size_t target_size = is_cpu ? target_size_cpu : target_size_gpu;
-        n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
+        n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - graph_n_nodes, target_size / op_size(out)) + 1;
+    }
+    if (run_whole_graph()) {
+        n_runs = std::max(n_runs / 5, 1);
     }
 
-    // duplicate the op
+    // Repeat the graph so each graph compute performs n_runs passes.
+    // Single-op tests repeat the root op; whole-graph tests repeat the whole graph.
+    // The nodes are executed in order, so repeating them just recomputes the same results.
     for (int i = 1; i < n_runs; i++) {
-        ggml_graph_add_node(gf, out);
+        if (run_whole_graph()) {
+            for (int j = 0; j < graph_n_nodes; ++j) {
+                ggml_graph_add_node(gf, ggml_graph_node(gf, j));
+            }
+        } else {
+            ggml_graph_add_node(gf, out);
+        }
     }
 
     // calculate memory
