@@ -436,8 +436,26 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
-        return false;
+    if (ggml_cuda_op_mul_mat_use_fwht(dst)) {
+        if (src1->ne[2] * src1->ne[3] <= 8) {
+            GGML_ASSERT(dst->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_are_same_shape(src1, dst));
+            GGML_ASSERT(src0->ne[0] == src0->ne[1] && src0->ne[0] == src1->ne[0]);
+            GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type) && dst->nb[0] == sizeof(float));
+            int nh = src1->ne[0];
+            GGML_ASSERT(nh > 1 && (nh & (nh - 1)) == 0);
+            GGML_ASSERT(dst->ne[0] % nh == 0);
+
+            if (ggml_cuda_hadamard_shuffle(src1->type, nh, (const char *) src1->data, (char *) dst->data,
+                    src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                    src1->nb[1], src1->nb[2], src1->nb[3], dst->nb[1], dst->nb[2], dst->nb[3], ctx.stream())) {
+                return false;
+            }
+        }
+
+        if (ggml_cuda_op_fwht(ctx, src1, dst)) {
+            return false;
+        }
     }
 
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3

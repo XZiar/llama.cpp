@@ -217,6 +217,14 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
+#if CUDART_VERSION >= 13000
+#   define _cmadv cudaMemAdvise
+#   define _cmpfa cudaMemPrefetchAsync
+#else
+#   define _cmadv cudaMemAdvise_v2
+#   define _cmpfa cudaMemPrefetchAsync_v2
+#endif
+
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
     cudaError_t err;
@@ -2318,7 +2326,23 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        GGML_LOG_ERROR("%s: %s failed\n", __func__, ggml_op_desc(dst));
+        GGML_LOG_ERROR("%s: %s failed, err=%s\n", __func__, ggml_op_desc(dst), cudaGetErrorString(err));
+        // dst
+        GGML_LOG_ERROR("  dst : name=%s op=%s type=%s ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] data=%p view_offs=%zu view_src=%s nbytes=%zu\n",
+            dst->name, ggml_op_name(dst->op), ggml_type_name(dst->type),
+            (long long)dst->ne[0], (long long)dst->ne[1], (long long)dst->ne[2], (long long)dst->ne[3],
+            dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
+            dst->data, dst->view_offs, dst->view_src ? dst->view_src->name : "(null)", ggml_nbytes(dst));
+        // src0 / src1 / src2
+        for (int i = 0; i < 3; ++i) {
+            const struct ggml_tensor * s = dst->src[i];
+            if (!s) continue;
+            GGML_LOG_ERROR("  src%d: name=%s op=%s type=%s ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] data=%p view_offs=%zu view_src=%s nbytes=%zu\n",
+                i, s->name, ggml_op_name(s->op), ggml_type_name(s->type),
+                (long long)s->ne[0], (long long)s->ne[1], (long long)s->ne[2], (long long)s->ne[3],
+                s->nb[0], s->nb[1], s->nb[2], s->nb[3],
+                s->data, s->view_offs, s->view_src ? s->view_src->name : "(null)", ggml_nbytes(s));
+        }
         CUDA_CHECK(err);
     }
 

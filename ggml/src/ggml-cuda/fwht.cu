@@ -145,6 +145,79 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
     }
 }
 
+template <int nh>
+static __device__ __forceinline__ void hadamard_butterfly(float * ys, int tid, float & scale) {
+    constexpr float ksqrt2 = 0.707106781f;
+    #pragma unroll
+    for (int h = 2; h < nh; h <<= 1) {
+        __syncthreads();
+        const int ii = tid/h, jj = tid%h;
+        const int j  = 2*h*ii + jj;
+        const float u = ys[j], v = ys[j+h];
+        ys[j+0] = u + v;
+        ys[j+h] = u - v;
+        scale *= ksqrt2;
+    }
+}
+
+template <int nh, typename T>
+static __global__ void hadamard_shuffle(const char * src, char * dst, int ne0,
+        size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3) {
+
+    constexpr float ksqrt2 = 0.707106781f;
+    const int nc  = ne0/nh;
+    const int ii1 = blockIdx.x;
+    const int i1  = ii1 / nc;
+    const int ic  = ii1 % nc;
+    const int i2  = blockIdx.y;
+    const int i3  = blockIdx.z;
+    const int tid = threadIdx.x;
+
+    const T * x = (const T *)((const char *)src + i1*nb01 + i2*nb02 + i3*nb03) + ic*nh;
+    float   * y = (float *)((const char *)dst + i1*nb1  + i2*nb2  + i3*nb3)  + ic*nh;
+
+    __shared__ float ys[nh];
+    const float a = ggml_cuda_cast<float>(x[2*tid + 0]);
+    const float b = ggml_cuda_cast<float>(x[2*tid + 1]);
+    ys[2*tid + 0] = a + b;
+    ys[2*tid + 1] = a - b;
+    float scale = ksqrt2;
+
+    hadamard_butterfly<nh>(ys, tid, scale);
+
+    __syncthreads();
+    y[2*tid + 0] = ys[2*tid + 0] * scale;
+    y[2*tid + 1] = ys[2*tid + 1] * scale;
+}
+
+template <typename T>
+static bool hadamard_shuffle_launch(int nh, const char * x, char * y, int ne0, dim3 num_blocks,
+        size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3, cudaStream_t stream) {
+    switch (nh) {
+        case  64: hadamard_shuffle< 64, T><<<num_blocks,  32, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
+        case 128: hadamard_shuffle<128, T><<<num_blocks,  64, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
+        case 256: hadamard_shuffle<256, T><<<num_blocks, 128, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
+        case 512: hadamard_shuffle<512, T><<<num_blocks, 256, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
+        default: return false;
+    }
+    return true;
+}
+
+bool ggml_cuda_hadamard_shuffle(ggml_type src_type, int nh, const char * x, char * y, int ne0, int ne1, int ne2, int ne3,
+        size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3, cudaStream_t stream) {
+    const dim3 num_blocks = dim3((ne0/nh)*ne1, ne2, ne3);
+    switch (src_type) {
+        case GGML_TYPE_F32:
+            return hadamard_shuffle_launch<float>(nh, x, y, ne0, num_blocks, nb01, nb02, nb03, nb1, nb2, nb3, stream);
+        case GGML_TYPE_F16:
+            return hadamard_shuffle_launch<half>(nh, x, y, ne0, num_blocks, nb01, nb02, nb03, nb1, nb2, nb3, stream);
+        case GGML_TYPE_BF16:
+            return hadamard_shuffle_launch<nv_bfloat16>(nh, x, y, ne0, num_blocks, nb01, nb02, nb03, nb1, nb2, nb3, stream);
+        default:
+            return false;
+    }
+}
+
 template <typename T>
 static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst) {
     const int     n    = src->ne[0];
@@ -220,7 +293,7 @@ bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
 
     return op->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
            a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
-           (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16) && ggml_is_contiguous(b) && ggml_is_contiguous(op) &&
+           (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16 || b->type == GGML_TYPE_BF16) && ggml_is_contiguous(b) && ggml_is_contiguous(op) &&
            ggml_are_same_shape(b, op);
 }
 
@@ -238,6 +311,8 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
             return ggml_cuda_op_fwht_impl<float>(ctx, src, dst);
         case GGML_TYPE_F16:
             return ggml_cuda_op_fwht_impl<half>(ctx, src, dst);
+        case GGML_TYPE_BF16:
+            return ggml_cuda_op_fwht_impl<nv_bfloat16>(ctx, src, dst);
         default:
             return false;
     }
