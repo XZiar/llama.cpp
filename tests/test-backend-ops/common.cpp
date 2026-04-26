@@ -57,6 +57,24 @@ const std::array<ggml_type, 12> base_types = {
     GGML_TYPE_IQ2_XXS
 };
 
+const std::array<ggml_type, 9> iqk_legacy_types = {
+    GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+    GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
+    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+};
+
+const std::array<ggml_type, 15> iqk_types = {
+    GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
+    GGML_TYPE_IQ4_KSS,
+    GGML_TYPE_IQ2_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ5_KS,
+    GGML_TYPE_IQ2_KL,
+    GGML_TYPE_IQ1_KT, GGML_TYPE_IQ2_KT, GGML_TYPE_IQ3_KT, GGML_TYPE_IQ4_KT
+};
+
+const std::array<ggml_type, 2> il_types = {
+    GGML_TYPE_IQ1_S_R4, GGML_TYPE_IQ1_M_R4
+};
+
 #ifdef __EMSCRIPTEN__
 #   define N_THREADS 1
 #else
@@ -123,7 +141,7 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
     if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
     } else if (ggml_is_quantized(tensor->type) || ggml_needs_scale(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
-        GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
+        GGML_ASSERT(tensor->ne[0] % ggml_blck_size(tensor->type) == 0);
 
          // dummy importance matrix
         std::vector<float> imatrix(tensor->ne[0], 1.0f);
@@ -136,31 +154,33 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
             }
         }
 
-        std::vector<uint8_t> dataq(ggml_row_size(tensor->type, nels));
+        const size_t n_per_row = tensor->ne[0];
+        const size_t n_rows = nels / n_per_row;
+        const size_t row_size = ggml_row_size(tensor->type, n_per_row);
+        std::vector<uint8_t> dataq(row_size * n_rows);
         {
-            // parallel quantization by block
-            size_t blck_size = ggml_blck_size(tensor->type);
-            size_t n_blocks = nels / blck_size;
-
+            // parallel quantization by row
             auto quantize_thread = [&](size_t start, size_t end) {
                 ggml_quantize_chunk(tensor->type, data.data(), dataq.data(),
-                    start * blck_size, end - start, blck_size, im);
+                    start * n_per_row, end - start, n_per_row, im);
             };
 
-            const size_t min_blocks_per_thread = 1;
-            const size_t n_quant_threads = std::min<size_t>(std::max<size_t>(N_THREADS, 1),
-                                                            std::max<size_t>(1, n_blocks / min_blocks_per_thread));
+            const auto nrows_interleaved = ggml_get_type_traits(tensor->type)->nrows_interleaved;
+            const size_t min_rows_per_thread = nrows_interleaved > 1 ? nrows_interleaved : 1;
+            GGML_ASSERT(n_rows % min_rows_per_thread == 0);
+            const size_t n_quant_threads = std::min<size_t>(std::max<size_t>(N_THREADS, 1), n_rows / min_rows_per_thread);
 
             if (n_quant_threads == 1) {
-                // single-threaded quantization: do all blocks in the current thread
-                quantize_thread(0, n_blocks);
+                // single-threaded quantization: do all rows in the current thread
+                quantize_thread(0, n_rows);
             } else {
                 std::vector<std::future<void>> tasks;
                 tasks.reserve(n_quant_threads);
-                for (size_t i = 0; i < n_quant_threads; i++) {
-                    size_t start =     i*n_blocks/n_quant_threads;
-                    size_t end   = (i+1)*n_blocks/n_quant_threads;
-                    tasks.push_back(std::async(std::launch::async, quantize_thread, start, end));
+                size_t rows_per_thread = (n_rows + n_quant_threads - 1) / n_quant_threads;
+                rows_per_thread = (rows_per_thread + min_rows_per_thread - 1) / min_rows_per_thread * min_rows_per_thread;
+                for (size_t i = 0; i < n_rows; i += rows_per_thread) {
+                    size_t end = std::min(i + rows_per_thread, n_rows);
+                    tasks.push_back(std::async(std::launch::async, quantize_thread, i, end));
                 }
                 for (auto & t : tasks) {
                     t.get();

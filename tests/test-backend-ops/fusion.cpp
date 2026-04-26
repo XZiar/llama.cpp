@@ -4932,6 +4932,104 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
+    for (ggml_type type : iqk_types) {
+        for (bool with_gate : {false, true}) {
+            for (bool use_id : {false, true}) {
+                for (bool b : {false, true}) {
+                    if (!use_id && b) {
+                        continue;
+                    }
+                    for (bool with_bias : {false, true}) {
+                        if (!with_gate && !with_bias) {
+                            continue;
+                        }
+                        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+                            if (!with_bias && glu_op == GGML_GLU_OP_SWIGLU_OAI) {
+                                continue;
+                            }
+                            if (!with_gate && glu_op != GGML_GLU_OP_SWIGLU) {
+                                continue;
+                            }
+                            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                                use_id, 16, 8, b, with_bias, with_gate, false));
+                            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                                use_id, 16, 8, b, with_bias, with_gate, false, {1, 1}));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (ggml_type type : il_types) {
+        // m is the src1 (cur) row count, unconstrained; n = 32 is the src0 (gate/up) row count,
+        // a multiple of nrows_interleaved so the interleaved super-blocks divide evenly
+        for (bool with_gate : {false, true}) {
+            for (bool use_id : {false, true}) {
+                for (bool b : {false, true}) {
+                    if (!use_id && b) {
+                        continue;
+                    }
+                    for (bool with_bias : {false, true}) {
+                        if (!with_gate && !with_bias) {
+                            continue;
+                        }
+                        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+                            if (!with_bias && glu_op == GGML_GLU_OP_SWIGLU_OAI) {
+                                continue;
+                            }
+                            if (!with_gate && glu_op != GGML_GLU_OP_SWIGLU) {
+                                continue;
+                            }
+                            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                                use_id, 16, 8, b, with_bias, with_gate, false));
+                            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                                use_id, 16, 8, b, with_bias, with_gate, false, {1, 1}));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (ggml_type type : iqk_types) {
+        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                false, 1, 1, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, false));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                true, 16, 8, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, false));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                false, 1, 1, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, true));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                true, 16, 8, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, true));
+        }
+    }
+    for (ggml_type type : il_types) {
+        // m is the src1 (cur) row count, unconstrained; n = 32 is the src0 (gate/up) row count,
+        // a multiple of nrows_interleaved so the interleaved super-blocks divide evenly
+        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                false, 1, 1, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, false));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                true, 16, 8, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, false));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                false, 1, 1, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, true));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                true, 16, 8, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, true));
+        }
+    }
+    for (ggml_type type : iqk_legacy_types) {
+        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                false, 1, 1, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, false));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                true, 16, 8, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, false));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                false, 1, 1, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, true));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, 32, 256,
+                true, 16, 8, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, true, true));
+        }
+    }
+
     // single-column gate fusion with K around the CUDA small-K limit, n is not a multiple of the rows per block
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
         for (int64_t k : {1792, 2048, 2304}) {
@@ -5126,6 +5224,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));
 
+    for (ggml_type type_a : iqk_types) {
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 4, 2, 64, 2048, 0, 1));
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 8, 8, 128, 2048, 0, 4));
+    }
+
     using variant = test_mul_mat_fusion::gate_up_variant;
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU,     1, 64, 512, {16, 4, false, 0, variant::GATE_OUTPUT}));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU,     1, 64, 512, {16, 4, false, 0, variant::MERGED_GATE_READER}));
@@ -5232,6 +5335,12 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
         GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
         GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+        GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
+        GGML_TYPE_IQ4_KSS,
+        GGML_TYPE_IQ2_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ5_KS,
+        GGML_TYPE_IQ2_KL,
+        GGML_TYPE_IQ1_S_R4, GGML_TYPE_IQ1_M_R4,
+        GGML_TYPE_IQ1_KT, GGML_TYPE_IQ2_KT, GGML_TYPE_IQ3_KT, GGML_TYPE_IQ4_KT
     };
 
     const auto perf_ffn = getenv("PERF_FFN");

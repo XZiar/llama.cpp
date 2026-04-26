@@ -18,6 +18,10 @@ extern const std::array<ggml_type, 30> all_types;
 
 extern const std::array<ggml_type, 12> base_types;
 
+extern const std::array<ggml_type, 9>  iqk_legacy_types;
+extern const std::array<ggml_type, 15> iqk_types;
+extern const std::array<ggml_type, 2>  il_types;
+
 #ifdef __EMSCRIPTEN__
 #   define N_THREADS 1
 #else

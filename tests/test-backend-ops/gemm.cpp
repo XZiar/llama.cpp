@@ -1426,6 +1426,19 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 8, 2, false, 72, 16, 2304));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 4, 4, false, 72, 16, 2304, 80, false, false, 2));
 
+    for (ggml_type type_a : iqk_types) {
+        for (int i = 1; i < 12; ++i) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16,  i, 256, {1,  1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ2_KS, GGML_TYPE_F32, 16, 3, 1280, {2, 2}, {2, 2}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 2, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_K, GGML_TYPE_F32, 4, 2, true, 16, 3, 1280, 0, true, true, 2, true));
+    for (ggml_type type_a : il_types) {
+        for (int i = 1; i < 12; ++i) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16,  i, 256, {1,  1}, {1, 1}));
+        }
+    }
+
 #if 0
     {
         // Test paths in OpenCL
@@ -1674,6 +1687,44 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_IQ2_XXS}) {
         for (int n : {1, 2, 16, 64}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 256, {1, 1}, {1, 1}));
+        }
+    }
+
+    for (ggml_type type_a : iqk_types) {
+        for (ggml_type type_b : {GGML_TYPE_F32}) {
+            if (ggml_blck_size(type_a) != 256) {
+                test_cases.emplace_back(new test_mul_mat(type_a, type_b, 16, 1, ggml_blck_size(type_a), {1,  1}, {1, 1}));
+            }
+            test_cases.emplace_back(new test_mul_mat(type_a, type_b, 16, 1, 256, {1,  1}, {1, 1}));
+        }
+    }
+    for (ggml_type type_a : il_types) {
+        for (ggml_type type_b : {GGML_TYPE_F32}) {
+            // vec_dot_type is Q8_K128 which requires k to be a multiple of 128,
+            // so the smallest valid k is 128 even though blck_size is 32
+            test_cases.emplace_back(new test_mul_mat(type_a, type_b, 16, 1, 128, {1,  1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, type_b, 16, 1, 256, {1,  1}, {1, 1}));
+        }
+    }
+    for (int bs : {1, 512}) {
+        for (ggml_type type_a : iqk_types) {
+            for (ggml_type type_b : {GGML_TYPE_F32}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, type_b, 3584, bs, 1024, {1,  1}, {1, 1}));
+            }
+        }
+    }
+    for (int bs : {1, 512}) {
+        for (ggml_type type_a : il_types) {
+            for (ggml_type type_b : {GGML_TYPE_F32}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, type_b, 3584, bs, 1024, {1,  1}, {1, 1}));
+            }
+        }
+    }
+    for (int bs : {1, 512}) {
+        for (ggml_type type_a : iqk_legacy_types) {
+            for (ggml_type type_b : {GGML_TYPE_F32}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, type_b, 3584, bs, 1024, {1,  1}, {1, 1}));
+            }
         }
     }
 #else
@@ -1929,6 +1980,37 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    for (ggml_type type_a : iqk_types) {
+        for (ggml_type type_b : {GGML_TYPE_F32 /*, GGML_TYPE_F16 */}) {
+            for (int n_mats : {4}) {
+                for (int n_used : {2}) {
+                    for (bool b : {false}) {
+                        for (int n : {1, 32}) {
+                            int m = 512;
+                            int k = 256;
+                            test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (ggml_type type_a : il_types) {
+        for (ggml_type type_b : {GGML_TYPE_F32 /*, GGML_TYPE_F16 */}) {
+            for (int n_mats : {4}) {
+                for (int n_used : {2}) {
+                    for (bool b : {false}) {
+                        for (int n : {1, 32}) {
+                            int m = 512;
+                            int k = 256;
+                            test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // skipped slots (negative ids)
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
         for (int n_used : {1, 2, 4}) {
@@ -2070,6 +2152,12 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 1, 16416, {8,  1}, {4, 1}, {0, 1, 2, 3}, 2*16416));
 
     // FWHT tests
+    for (int h : {64, 128, 256}) {
+        for (int len : {128, 1024, 4096, 8192, 16384}) {
+            test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, h, len, h));
+        }
+    }
+
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 1, 64));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 256, 1, 256));
@@ -2153,6 +2241,12 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
         GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
         GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+        GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
+        GGML_TYPE_IQ4_KSS,
+        GGML_TYPE_IQ2_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ5_KS,
+        GGML_TYPE_IQ2_KL,
+        GGML_TYPE_IQ1_S_R4, GGML_TYPE_IQ1_M_R4,
+        GGML_TYPE_IQ1_KT, GGML_TYPE_IQ2_KT, GGML_TYPE_IQ3_KT, GGML_TYPE_IQ4_KT
     };
 
     const auto perf_ffn = getenv("PERF_FFN");
