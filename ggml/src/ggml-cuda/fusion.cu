@@ -2478,8 +2478,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         // the fused kernels read an F32 bias; MMVQ and MMVF also read a BF16 bias (e.g. the residual) of a BF16 result
         // the kernels read the bias from memory, so the bias cannot be the matmul result
+        // the interleaved iqk MMVQ kernels read an F32 bias only
         const bool bias_bf16 = bias_tensor->type == GGML_TYPE_BF16 && bias_op == GGML_OP_ADD &&
-            mm_node->type == GGML_TYPE_BF16 && bias_node->type == GGML_TYPE_BF16;
+            mm_node->type == GGML_TYPE_BF16 && bias_node->type == GGML_TYPE_BF16 &&
+            ggml_get_type_traits(src0->type)->nrows_interleaved <= 1;
         if ((bias_tensor->type != GGML_TYPE_F32 && !bias_bf16) || bias_tensor == mm_node) {
             continue;
         }
