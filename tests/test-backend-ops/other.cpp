@@ -4095,6 +4095,15 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
         }
     }
+    for (ggml_type type : iqk_types) {
+        for (int b : { 1, 7 }) {
+            for (bool v : { false, true }) {
+                for (bool vs0 : { false, true }) {
+                    test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v, vs0));
+                }
+            }
+        }
+    }
     for (int b : {1, 7}) {
         for (bool v : {false, true}) {
             for (bool vs0 : {false, true}) {
