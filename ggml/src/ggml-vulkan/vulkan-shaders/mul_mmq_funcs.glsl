@@ -764,10 +764,12 @@ void iq1_store_group(const uint buf_ib, const uint iqs, const int grid, const in
 #endif
 
 // Tail block of a row: a tile that is out of bounds reads as zero.
+#if defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
 void iq_store_empty_group(const uint buf_ib, const uint iqs) {
     buf_a[buf_ib].qs[2 * iqs] = 0;
     buf_a[buf_ib].qs[2 * iqs + 1] = 0;
 }
+#endif
 
 #if defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS)
 // Byte loads for one 8-value IQ2 group. IQ2_S keeps the two high bits of the grid

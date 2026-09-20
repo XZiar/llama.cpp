@@ -51,6 +51,43 @@ const std::vector<std::string> type_names = {
     "f8_e4m3",
 };
 
+const std::vector<std::string> iqk_type_names = {
+    "iq2_k",
+    "iq3_k",
+    "iq4_k",
+    "iq5_k",
+    "iq6_k",
+    "iq4_kss",
+    "iq2_ks",
+    "iq3_ks",
+    "iq4_ks",
+    "iq5_ks",
+    "iq2_kl",
+    "iq1_kt",
+    "iq2_kt",
+    "iq3_kt",
+    "iq4_kt",
+};
+
+const std::vector<std::string> iqk2_type_names = {
+    "iq2_k",
+    "iq3_k",
+    "iq2_ks",
+    "iq3_ks",
+};
+
+const std::vector<std::string> iqk_sg_type_names = {
+    "iq2_k",
+    "iq3_k",
+    "iq4_k",
+    "iq5_k",
+    "iq6_k",
+    "iq2_ks",
+    "iq3_ks",
+    "iq4_ks",
+    "iq5_ks",
+};
+
 enum MatMulIdType {
     NONE,
     DEFAULT,
@@ -327,6 +364,65 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         }
     }
 
+    if (!coopmat2) {
+        for (const auto& tname : iqk_type_names) {
+            const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+            const std::map<std::string, std::string> float_type_dict = {
+                {"FLOAT_TYPE",   FLOAT_TYPE(1, tname)},
+                {"FLOAT_TYPEV2", FLOAT_TYPE(2, tname)},
+                {"FLOAT_TYPEV4", FLOAT_TYPE(4, tname)},
+                {"FLOAT_TYPEV8", FLOAT_TYPE(8, tname)},
+            };
+            const std::map<std::string, std::string> common_defines = {
+                {data_a_key, "1"},
+                {"IQK_LUT_TYPE", "float"},
+                {"LOAD_VEC_A", "4"},
+                {"LOAD_VEC_B", load_vec},
+                {"D_TYPE", "float"},
+            };
+
+            string_to_spv(shader_name + "_" + tname + "_f16" + dot2_sfx, source_name,
+                          merge_maps(merge_maps(base_dict, float_type_dict),
+                                     merge_maps(common_defines, {{"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}})),
+                          fp16, coopmat, coopmat2, f16acc);
+            string_to_spv(shader_name + "_" + tname + "_f32" + dot2_sfx, source_name,
+                          merge_maps(merge_maps(base_dict, float_type_dict),
+                                     merge_maps(common_defines, {{"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}})),
+                          fp16, coopmat, coopmat2, f16acc);
+        }
+
+        if (coopmat && f16acc && !dot2) {
+            for (const auto& tname : iqk2_type_names) {
+                const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+                const auto cm1_defines = merge_maps(base_dict, {
+                    {data_a_key, "1"},
+                    {"LOAD_VEC_B", load_vec},
+                    {"D_TYPE", "float"},
+                });
+
+                string_to_spv(shader_name + "_cm1_iqk_" + tname + "_f16", "mul_mm_cm1_iqk2.comp",
+                              merge_maps(cm1_defines, {{"B_TYPE", aligned_b_type_f16}}),
+                              fp16, coopmat, coopmat2, f16acc);
+                string_to_spv(shader_name + "_cm1_iqk_" + tname + "_f32", "mul_mm_cm1_iqk2.comp",
+                              merge_maps(cm1_defines, {{"B_TYPE", aligned_b_type_f32}}),
+                              fp16, coopmat, coopmat2, f16acc);
+            }
+        }
+    }
+
+    if (!f16acc && !coopmat2 && !dot2) {
+        for (const auto& tname : iqk_type_names) {
+            const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+            const std::map<std::string, std::string> float_type_dict = {
+                {"FLOAT_TYPE",   FLOAT_TYPE(1, tname)},
+                {"FLOAT_TYPEV2", FLOAT_TYPE(2, tname)},
+                {"FLOAT_TYPEV4", FLOAT_TYPE(4, tname)},
+                {"FLOAT_TYPEV8", FLOAT_TYPE(8, tname)},
+            };
+            string_to_spv(shader_name + "_" + tname + "_q8_1", coopmat ? "mul_mmq_cm1_iqk.comp" : "mul_mmq_iqk.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+        }
+    }
+
     // Quant shader: one SPIR-V for all quant types, selected via MmTypeA spec constant
     {
         const std::map<std::string, std::string> quant_float_type_dict = {
@@ -525,6 +621,46 @@ void process_shaders() {
             string_to_spv("get_rows_" + tname, shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}));
         }
         string_to_spv("get_rows_" + tname + "_f32", shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
+    }
+
+    for (const auto& tname : iqk_type_names) {
+        const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+        string_to_spv("dequant_" + tname, "dequant_iqk.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
+
+        string_to_spv("get_rows_" + tname, "get_rows_quant.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"TEMP_TYPE", "float"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}));
+        string_to_spv("get_rows_" + tname + "_f32", "get_rows_quant.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"TEMP_TYPE", "float"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
+    }
+
+    for (const auto& tname : iqk_type_names) {
+        const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+        const std::string shader = "mul_mat_vec_iqk.comp";
+        string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}}));
+        string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+        string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+        string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}}));
+        string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+        string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+        string_to_spv("mul_mat_vec_sgrow_" + tname + "_q8_1_f32", "mul_mat_vec_sgrow_iqk.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}}));
+        string_to_spv("mul_mat_vec_id_sgrow_" + tname + "_q8_1_f32", "mul_mat_vec_sgrow_iqk.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}}));
+
+        if (tname == "iq2_k" || tname == "iq3_k" || tname == "iq4_k" || tname == "iq5_k" || tname == "iq6_k" ||
+            tname == "iq2_ks" || tname == "iq3_ks" || tname == "iq4_ks" || tname == "iq5_ks") {
+            for (const uint32_t subgroup_size : {16u, 32u, 64u}) {
+                const std::string subgroup_size_define = std::to_string(subgroup_size);
+                const std::map<std::string, std::string> sg_defines = merge_maps(base_dict, {
+                    {data_a_key, "1"},
+                    {"D_TYPE", "float"},
+                    {"ACC_TYPE", "float"},
+                    {"SUBGROUP_SIZE", subgroup_size_define},
+                });
+                string_to_spv("mul_mat_vec_sg_" + tname + "_q8_1_f32_sg" + subgroup_size_define,
+                              "mul_mat_vec_sg_iqk.comp", sg_defines);
+                string_to_spv("mul_mat_vec_id_sg_" + tname + "_q8_1_f32_sg" + subgroup_size_define,
+                              "mul_mat_vec_sg_iqk.comp", merge_maps(sg_defines, {{"MUL_MAT_ID", "1"}}));
+            }
+        }
     }
 
     string_to_spv("get_rows_i32", "get_rows.comp", {{"TEMP_TYPE", "uint"}, {"A_TYPE", "uint"}, {"B_TYPE", "int"}, {"D_TYPE", "uint"}});
@@ -1025,6 +1161,25 @@ void write_output_files(const char * header, const char * source) {
             }
         }
     }
+
+    for (const auto & type : iqk_type_names) {
+        write_dmmv(type, "q8_1", false, "");
+        write_dmmv(type, "q8_1", true, "");
+    }
+
+    auto write_dmmv_sg = [&](const std::string & type, bool id) {
+        const std::string prefix = std::string("mul_mat_vec_") + (id ? "id_" : "") + "sg_" + type + "_q8_1_f32_";
+        for (const std::string field : {"data", "len"}) {
+            declare_table(field, std::string("arr_dmmv_") + (id ? "id_" : "") + "sg_" + type + "_q8_1_f32", "[3]");
+            src << prefix << "sg16_" << field << ", " << prefix << "sg32_" << field << ", " << prefix << "sg64_" << field << "};\n";
+        }
+    };
+
+    for (const auto & type : iqk_sg_type_names) {
+        write_dmmv_sg(type, false);
+        write_dmmv_sg(type, true);
+    }
+
     hdr.close();
     src.close();
 }

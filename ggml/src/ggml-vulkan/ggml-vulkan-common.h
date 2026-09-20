@@ -77,6 +77,7 @@ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t siz
 vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t size);
 
 // pipelines
+bool ggml_vk_is_verbose();
 size_t vk_tensor_offset(const ggml_tensor * tensor);
 uint32_t get_misalign_bytes(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
 void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx);
@@ -327,6 +328,19 @@ size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t 
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
+inline void ggml_vk_log_push_constants_raw(const void * data, size_t size) {
+    const auto * values = reinterpret_cast<const uint32_t *>(data);
+    const size_t count = size / sizeof(uint32_t);
+    std::cerr << "push_constants=[";
+    for (size_t i = 0; i < count; ++i) {
+        if (i != 0) {
+            std::cerr << ",";
+        }
+        std::cerr << values[i];
+    }
+    std::cerr << "]";
+}
+
 inline void ggml_vk_dispatch_pipeline_impl(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> descriptor_buffer_infos, const void * push_constants, size_t push_constants_size, std::array<uint32_t, 3> elements) {
     // The pipeline of a generated epilogue takes the epilogue's buffers and push constants after the anchor's.
     if (ctx->epilogue && pipeline == ctx->epilogue->pipeline) {
@@ -339,11 +353,25 @@ inline void ggml_vk_dispatch_pipeline_impl(ggml_backend_vk_context* ctx, vk_cont
     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
     const uint32_t wg1 = CEIL_DIV(elements[1], pipeline->wg_denoms[1]);
     const uint32_t wg2 = CEIL_DIV(elements[2], pipeline->wg_denoms[2]);
-    VK_LOG_DEBUG("ggml_vk_dispatch_pipeline(" << pipeline->name << ", {";
-    for (auto& buffer : descriptor_buffer_infos) {
-        std::cerr << "(" << buffer.buffer << ", " << buffer.offset << ", " << buffer.range << "), ";
+    if (ggml_vk_is_verbose()) {
+        const uint32_t local_size_x = pipeline->specialization_constants.empty() ? 0 : pipeline->specialization_constants[0];
+        std::cerr << "ggml_vk_dispatch_pipeline: pipeline=" << pipeline->name
+                  << ", shader=" << pipeline->name
+                  << ", elements=(" << elements[0] << "," << elements[1] << "," << elements[2] << ")"
+                  << ", workgroups=(" << wg0 << "," << wg1 << "," << wg2 << ")"
+                  << ", local_size=(" << local_size_x << ",1,1)"
+                  << ", required_subgroup_size=" << pipeline->required_subgroup_size
+                  << ", specialization_constants=[";
+        for (size_t i = 0; i < pipeline->specialization_constants.size(); ++i) {
+            if (i != 0) {
+                std::cerr << ",";
+            }
+            std::cerr << pipeline->specialization_constants[i];
+        }
+        std::cerr << "], ";
+        ggml_vk_log_push_constants_raw(push_constants, push_constants_size);
+        std::cerr << std::endl;
     }
-    std::cerr << "}, (" << wg0 << "," << wg1 << "," << wg2 << "))");
     GGML_ASSERT(wg0 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
                 wg1 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
                 wg2 <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
