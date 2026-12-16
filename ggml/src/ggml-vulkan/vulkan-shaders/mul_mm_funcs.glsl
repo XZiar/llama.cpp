@@ -22,6 +22,31 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
     buf_a[a_shmem_index(m, k_pair)] = value;
 }
 
+#ifdef MULMAT_QUANT
+float ptq1_0_trit_mmq(uint ib, uint e) {
+    uint b;
+    uint n;
+    if (e < 80u) {
+        b = uint(a_ptq1_0.data[ib].qs[e & 15u]);
+        n = e >> 4u;
+    } else if (e < 120u) {
+        const uint t = e - 80u;
+        b = uint(a_ptq1_0.data[ib].qs[16u + (t & 7u)]);
+        n = t >> 3u;
+    } else {
+        const uint t = e - 120u;
+        b = uint(a_ptq1_0.data[ib].qh[t & 1u]);
+        n = t >> 1u;
+    }
+
+    uint v = b;
+    for (uint i = 0u; i < n; ++i) {
+        v = (v * 3u) & 0xFFu;
+    }
+    return float(int((v * 3u) >> 8u) - 1);
+}
+#endif
+
 void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
