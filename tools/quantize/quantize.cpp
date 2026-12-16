@@ -145,7 +145,7 @@ static void usage(const char * executable) {
     printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n", executable);
     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file] [--prune-layers]\n");
     printf("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude]\n");
-    printf("       [--target-scoring] [--state-file] model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
+    printf("       [--target-scoring] [--state-file] [--estimate-imatrix] model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
     printf("  --allow-requantize\n");
     printf("                                      allow requantizing tensors that have already been quantized\n");
     printf("                                      WARNING: this can severely reduce quality compared to quantizing\n");
@@ -161,6 +161,9 @@ static void usage(const char * executable) {
     printf("                                      reuse matching tensors from this model when their type matches the target type\n");
     printf("  --chat-template file_name\n");
     printf("                                      use the contents of this file as tokenizer.chat_template\n");
+    printf("  --estimate-imatrix\n");
+    printf("                                      estimate the importance from the weights for tensors that have no imatrix data\n");
+    printf("                                      cannot be used with --target-bpw or --target-size\n");
     printf("  --include-weights tensor_name\n");
     printf("                                      use importance matrix for this/these tensor(s)\n");
     printf("  --exclude-weights tensor_name\n");
@@ -747,6 +750,8 @@ int llama_quantize(int argc, char ** argv) {
             }
         } else if (strcmp(argv[arg_idx], "--dry-run") == 0) {
             params.dry_run = true;
+        } else if (strcmp(argv[arg_idx], "--estimate-imatrix") == 0) {
+            params.estimate_imatrix = true;
         } else if (strcmp(argv[arg_idx], "--allow-requantize") == 0) {
             params.allow_requantize = true;
         } else if (strcmp(argv[arg_idx], "--pure") == 0) {
@@ -810,6 +815,10 @@ int llama_quantize(int argc, char ** argv) {
     }
     if (!target_scoring.empty() && target_bpw == -1.0f && target_size == -1) {
         fprintf(stderr, "%s: --target-scoring needs --target-bpw or --target-size\n", __func__);
+        return 1;
+    }
+    if (params.estimate_imatrix && (target_bpw != -1.0f || target_size != -1)) {
+        fprintf(stderr, "%s: --estimate-imatrix cannot be used with --target-bpw or --target-size\n", argv[0]);
         return 1;
     }
 

@@ -3531,6 +3531,226 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
     qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int)qs.model.hparams.n_layer_all;
 }
 
+//
+// weight-only importance estimate, used for tensors without imatrix data
+//
+
+struct estimate_sums {
+    std::vector<float> col; // per slice: 2 + c_j/<c>, with c_j the column energy
+    std::vector<float> row; // per slice: r_i/<r>, with r_i the row energy
+};
+
+using estimate_lookup = std::function<const estimate_sums * (const std::string &)>;
+
+// multiplies values by the stats of the tensors feeding or following this one, returns the partners used
+static std::vector<std::string> estimate_couple(const std::string & name, std::vector<float> & values, const estimate_lookup & find) {
+    std::vector<std::string> used;
+    std::string p;
+
+    const auto match = [&](const char * suffix) {
+        const size_t n = std::strlen(suffix);
+        if (name.size() < n || name.compare(name.size() - n, n, suffix) != 0) { return false; }
+        p = name.substr(0, name.size() - n);
+        return true;
+    };
+    const auto apply_col = [&](const char * suffix) {
+        const estimate_sums * s = find(p + suffix);
+        if (s && s->col.size() == values.size()) {
+            for (size_t j = 0; j < values.size(); ++j) { values[j] *= s->col[j]; }
+            used.push_back(p + suffix);
+        }
+    };
+    const auto apply_ugd = [&](const char * ug, const char * down) {
+        const estimate_sums * s = find(p + ug);
+        const estimate_sums * d = find(p + down);
+        if (s && d && s->col.size() == values.size() && d->row.size() == values.size()) {
+            for (size_t j = 0; j < values.size(); ++j) { values[j] *= s->col[j] * (2.0f + d->row[j]); }
+            used.push_back(p + ug);
+            used.push_back(p + down);
+        }
+    };
+    const auto apply_down = [&](const char * up, const char * gate) {
+        const estimate_sums * u = find(p + up);
+        const estimate_sums * g = find(p + gate);
+        if (u && g && u->row.size() == values.size() && g->row.size() == values.size()) {
+            for (size_t j = 0; j < values.size(); ++j) { values[j] *= 8.0f * u->row[j] * g->row[j] + 1.0f; }
+            used.push_back(p + up);
+            used.push_back(p + gate);
+        }
+    };
+
+    if      (match(".ffn_up.weight"))        { apply_col(".ffn_gate.weight"); }
+    else if (match(".ffn_gate.weight"))      { apply_col(".ffn_up.weight"); }
+    else if (match(".ffn_down.weight"))      { apply_down(".ffn_up.weight", ".ffn_gate.weight"); }
+    else if (match(".ffn_up_exps.weight"))   { apply_ugd(".ffn_gate_exps.weight", ".ffn_down_exps.weight"); }
+    else if (match(".ffn_gate_exps.weight")) { apply_ugd(".ffn_up_exps.weight",   ".ffn_down_exps.weight"); }
+    else if (match(".ffn_down_exps.weight")) { apply_down(".ffn_up_exps.weight", ".ffn_gate_exps.weight"); }
+    else if (match(".attn_q.weight"))        { apply_col(".attn_k.weight"); }
+    else if (match(".attn_k.weight"))        { apply_col(".attn_q.weight"); }
+    else if (match(".attn_v.weight"))        { apply_col(".attn_k.weight"); apply_col(".attn_q.weight"); }
+    else if (match(".ssm_out.weight")) {
+        const estimate_sums * s = find(p + ".attn_qkv.weight");
+        if (s && values.size() <= s->row.size()) {
+            for (size_t j = 0; j < values.size(); ++j) { values[j] *= 2.0f + s->row[j]; }
+            used.push_back(p + ".attn_qkv.weight");
+        }
+    }
+
+    return used;
+}
+
+// streams the tensor in slabs and returns its normalized column and row energies
+static estimate_sums estimate_tensor_sums(
+        const llama_model_loader & ml,
+        const llama_model_loader::llama_tensor_weight & weight,
+        size_t max_buf_size,
+        llama_quantize_threadpool & threadpool,
+        int nthread,
+        std::vector<no_init<uint8_t>> & read_data,
+        std::vector<no_init<float>> & f32_buf) {
+    const ggml_tensor * t = weight.tensor;
+    const int64_t ne0 = t->ne[0];
+    const int64_t ne1 = t->ne[1];
+    const int64_t nslices = t->ne[2]*t->ne[3];
+    const int64_t nrows_total = ne1*nslices;
+
+    const size_t row_size = ggml_row_size(t->type, ne0);
+    const size_t bytes_per_row = row_size + (t->type == GGML_TYPE_F32 ? 0 : ne0*sizeof(float));
+    const int64_t interleave = std::max<int64_t>(1, ggml_get_type_traits(t->type)->nrows_interleaved);
+    const int64_t nrows_slab_max = std::min<int64_t>(nrows_total, max_buf_size/bytes_per_row);
+    const int64_t nrows_slab = std::max<int64_t>(interleave, (nrows_slab_max/interleave)*interleave);
+
+    std::vector<double> col(ne0*nslices, 0.0);
+    std::vector<double> row(nrows_total, 0.0);
+
+    for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
+        const int64_t nrows_cur = std::min(nrows_slab, nrows_total - ir);
+        const size_t size = nrows_cur*row_size;
+        if (!ml.use_mmap && read_data.size() < size) { read_data.resize(size); }
+        const void * src = ml.load_data_range(weight, ir*row_size, size, read_data.data());
+
+        const float * f32;
+        if (t->type == GGML_TYPE_F32) {
+            f32 = (const float *) src;
+        } else {
+            if (f32_buf.size() < (size_t) (nrows_cur*ne0)) { f32_buf.resize(nrows_cur*ne0); }
+            llama_tensor_dequantize_impl(t->type, src, (float *) f32_buf.data(), threadpool, ne0, nrows_cur, nthread);
+            f32 = (const float *) f32_buf.data();
+        }
+
+        for (int64_t r = 0; r < nrows_cur; ++r) {
+            double * c = col.data() + ((ir + r)/ne1)*ne0;
+            const float * x = f32 + r*ne0;
+            double sum = 0.0;
+            for (int64_t j = 0; j < ne0; ++j) {
+                const double v2 = (double) x[j]*x[j];
+                c[j] += v2;
+                sum  += v2;
+            }
+            row[ir + r] = sum;
+        }
+    }
+
+    estimate_sums out;
+    out.col.resize(col.size());
+    out.row.resize(row.size());
+    for (int64_t s = 0; s < nslices; ++s) {
+        double mean_c = 0.0;
+        double mean_r = 0.0;
+        for (int64_t j = 0; j < ne0; ++j) { mean_c += col[s*ne0 + j]; }
+        for (int64_t i = 0; i < ne1; ++i) { mean_r += row[s*ne1 + i]; }
+        mean_c /= ne0;
+        mean_r /= ne1;
+        for (int64_t j = 0; j < ne0; ++j) { out.col[s*ne0 + j] = mean_c > 0 ? (float) (2.0 + col[s*ne0 + j]/mean_c) : 1.0f; }
+        for (int64_t i = 0; i < ne1; ++i) { out.row[s*ne1 + i] = mean_r > 0 ? (float) (row[s*ne1 + i]/mean_r) : 1.0f; }
+    }
+
+    return out;
+}
+
+// adds an estimated entry to values_data for every quantizable tensor that has none
+static void estimate_missing_imatrix(
+        const llama_model_quantize_params * params,
+        const llama_model_loader & ml,
+        const std::vector<const llama_model_loader::llama_tensor_weight *> & tensors,
+        const std::vector<tensor_metadata> & metadata,
+        const std::unordered_set<std::string> & unused_kv_tensors,
+        llama_quantize_threadpool & threadpool,
+        int nthread,
+        std::unordered_map<std::string, std::vector<float>> & values_data) {
+    const size_t n = tensors.size();
+
+    std::unordered_map<std::string, size_t> index;
+    std::vector<char> eligible(n, 0);
+    std::vector<char> missing(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const auto & tm = metadata[i];
+        const ggml_type type = tensors[i]->tensor->type;
+        index[tm.name] = i;
+        // token embeddings are lookups, not matmul inputs, so column energy means nothing for them
+        eligible[i] = tm.allows_quantization && !tensor_name_match_token_embd(tm.name.c_str()) &&
+                      !unused_kv_tensors.count(tm.name) && (!ggml_is_quantized(type) || params->allow_requantize);
+        missing[i] = eligible[i] && !values_data.count(tm.remapped_imatrix_name);
+    }
+
+    // tensors to read: the missing ones and the partners they are coupled with
+    std::vector<char> need(missing);
+    for (size_t i = 0; i < n; ++i) {
+        if (!missing[i]) { continue; }
+        std::vector<float> unused;
+        estimate_couple(metadata[i].name, unused, [&](const std::string & other) -> const estimate_sums * {
+            const auto it = index.find(other);
+            if (it != index.end() && eligible[it->second]) { need[it->second] = 1; }
+            return nullptr;
+        });
+    }
+
+    const int n_missing = (int) std::count(missing.begin(), missing.end(), 1);
+    const int n_scan    = (int) std::count(need.begin(), need.end(), 1);
+    if (n_missing == 0) { return; }
+
+    LLAMA_LOG_INFO("%s: estimating importance from the weights for %d tensors without imatrix data (%d tensors scanned)\n",
+        __func__, n_missing, n_scan);
+
+    const size_t max_buf_size = params->max_buf_size ? params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE;
+
+    std::unordered_map<std::string, estimate_sums> sums;
+    std::vector<no_init<uint8_t>> read_data;
+    std::vector<no_init<float>> f32_buf;
+    int idx = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!need[i]) { continue; }
+        if (params->abort_callback && params->abort_callback(params->abort_callback_data)) { throw std::runtime_error("interrupted"); }
+
+        const auto & weight = *tensors[i];
+        const ggml_tensor * tensor = weight.tensor;
+        LLAMA_LOG_INFO("[%4d/%4d] %-36s - [%s], type = %6s, ",
+            ++idx, n_scan, metadata[i].name.c_str(), llama_format_tensor_shape(tensor).c_str(), ggml_type_name(tensor->type));
+
+        sums.emplace(metadata[i].name, estimate_tensor_sums(ml, weight, max_buf_size, threadpool, nthread, read_data, f32_buf));
+
+        LLAMA_LOG_INFO("%s\n", missing[i] ? "estimating imatrix" : "scanned for coupling only");
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        if (!missing[i]) { continue; }
+
+        const auto & name = metadata[i].name;
+        std::vector<float> values = sums.at(name).col;
+        const auto used = estimate_couple(name, values, [&](const std::string & other) -> const estimate_sums * {
+            const auto it = sums.find(other);
+            return it == sums.end() ? nullptr : &it->second;
+        });
+
+        std::string partners;
+        for (const auto & u : used) { partners += (partners.empty() ? "" : ", ") + u; }
+        LLAMA_LOG_INFO("%s: estimated imatrix for %s (%zu values)%s%s\n", __func__, name.c_str(), values.size(),
+            used.empty() ? "" : ", coupled with ", partners.c_str());
+
+        values_data[metadata[i].remapped_imatrix_name] = std::move(values);
+    }
+}
+
 // main quantization driver
 static void llama_model_quantize_impl(const std::string & fname_inp, const std::string & fname_out, const char * fname_ref, const llama_model_quantize_params * params) {
     llama_ftype ftype = params->ftype;
@@ -3539,6 +3759,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     const ggml_type default_type = llama_ftype_get_default_type(ftype);
     if (default_type == GGML_TYPE_COUNT) { throw std::runtime_error(format("invalid output file type %d\n", ftype)); }
+
+    if (params->estimate_imatrix && (params->target_bpw != -1.0f || params->target_size != -1)) {
+        throw std::runtime_error("--estimate-imatrix cannot be used with --target-bpw/--target-size");
+    }
 
     // mmap consistently increases speed on Linux, and also increases speed on Windows with
     // hot cache. It may cause a slowdown on macOS, possibly related to free memory.
@@ -3637,6 +3861,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     quantize_state_impl qs(*model, params);
 
     if (params->only_copy) { ftype = ml.ftype; }
+    if (params->estimate_imatrix && !params->only_copy) { qs.has_imatrix = true; }
     const std::unordered_map<std::string, std::vector<float>> * values_data = nullptr;
     const std::unordered_map<std::string, std::vector<float>> * activations_data = nullptr;
     const std::unordered_map<std::string, std::vector<float>> * statistics_data = nullptr;
@@ -3825,7 +4050,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
 
-        if (params->imatrix) { metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped); }
+        if (params->imatrix || params->estimate_imatrix) { metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped); }
         else if (metadata[i].allows_quantization && metadata[i].requires_imatrix) {
             if (params->dry_run) { will_require_imatrix = true; }
             else {
@@ -3838,6 +4063,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 throw std::runtime_error("this quantization requires an imatrix!");
             }
         }
+    }
+
+    llama_quantize_threadpool threadpool(nthread);
+
+    if (params->estimate_imatrix && !params->only_copy && !params->dry_run) {
+        estimate_missing_imatrix(params, ml, tensors, metadata, unused_kv_tensors, threadpool, nthread, vdata);
+        values_data = & vdata;
     }
 
     // report missing imatrix coverage early
@@ -3883,7 +4115,6 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     std::vector<no_init<uint8_t>> ref_data;
     std::vector<no_init<uint8_t>> work;
     std::vector<no_init<float>> f32_conv_buf;
-    llama_quantize_threadpool threadpool(nthread);
 
     const size_t max_buf_size = params->max_buf_size ? params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE;
 
@@ -4067,7 +4298,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             if (quantize) {
                 new_size = ggml_nrows(tensor) * ggml_row_size(new_type, tensor->ne[0]);
                 LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB (%s)\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0, ggml_type_name(new_type));
-                if (!will_require_imatrix && tm.requires_imatrix) { will_require_imatrix = true; }
+                if (!will_require_imatrix && tm.requires_imatrix && !params->estimate_imatrix) { will_require_imatrix = true; }
             } else {
                 new_size = tensor_size;
                 LLAMA_LOG_INFO("size = %.2f MiB\n", new_size/1024.0/1024.0);
@@ -4235,6 +4466,7 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.pure                        =*/ false,
         /*.keep_split                  =*/ false,
         /*.dry_run                     =*/ false,
+        /*.estimate_imatrix            =*/ false,
         /*.imatrix                     =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.tt_overrides                =*/ nullptr,
