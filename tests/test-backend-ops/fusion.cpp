@@ -5361,7 +5361,7 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                     test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 256, 8, true, 512, bs, 2048, 1));
                     test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 256, 8, false, 512, bs, 2048, 1));
                     test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
-                        bs, 512, 2048, true, 256, 8, true, false, true, false, {1, 1}, false, type_b, type_b, true, true));
+                        bs, 512, 2048, true, 256, 8, true, false, true, false, {1, 1}, false, type_b, type_b, true, false));
                     test_cases.emplace_back(new test_moe_down_sum(type_a, 256, 8, 2048, 512, 0, bs));
                 }
             }
@@ -5373,7 +5373,8 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 for (ggml_type type_b : {GGML_TYPE_F32}) {
                     test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 256, 8, false, 1024, bs, 3072, 1));
                     test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
-                        bs, 1024, 3072, true, 256, 8, true, false, true, false, {1, 1}, false, type_b, type_b, true, true));
+                        bs, 1024, 3072, true, 256, 8, true, false, true, false, {1, 1}, false, type_b, type_b, true, false));
+                    test_cases.emplace_back(new test_moe_down_sum(type_a, 256, 8, 3072, 1024, 0, bs));
                 }
             }
         }
@@ -5384,7 +5385,8 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 for (ggml_type type_b : {GGML_TYPE_F32}) {
                     test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 512, 10, false, 1024, bs, 4096, 1));
                     test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
-                        bs, 1024, 4096, true, 512, 10, true, false, true, false, {1, 1}, false, type_b, type_b, true, true));
+                        bs, 1024, 4096, true, 512, 10, true, false, true, false, {1, 1}, false, type_b, type_b, true, false));
+                    test_cases.emplace_back(new test_moe_down_sum(type_a, 512, 10, 4096, 1024, 0, bs));
                 }
             }
         }
@@ -5396,6 +5398,7 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                     test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 256, 8, false, 1536, bs, 3072, 1));
                     test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
                         bs, 1536, 3072, true, 256, 8, true, false, true, false, {1, 1}, false, type_b, type_b, true, false));
+                    test_cases.emplace_back(new test_moe_down_sum(type_a, 256, 8, 3072, 1536, 0, bs));
                 }
             }
         }
@@ -5407,6 +5410,7 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                     test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 256, 6, false, 2048, bs, 4096, 1));
                     test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,
                         bs, 2048, 4096, true, 256, 6, true, false, true, false, {1, 1}, false, type_b, type_b, true, false));
+                    test_cases.emplace_back(new test_moe_down_sum(type_a, 256, 6, 4096, 2048, 0, bs));
                 }
             }
         }
