@@ -1,0 +1,515 @@
+#define IQK_MMQ_LUT
+#define IQK_MMQ_LUT_LARGE
+#define MMQ
+#define B_TYPEV4 block_q8_1_x4_packed128
+#define D_TYPE float
+#define FLOAT_TYPE float
+
+#include "mul_mat_vec_base.cl"
+
+#include "mmq_iqk.cl"
+
+#define SGROW_SUBGROUP_SIZE 16
+#define SGROW_SUBGROUPS (BLOCK_SIZE / SGROW_SUBGROUP_SIZE)
+
+typedef FLOAT_TYPE sgrow_scratch[NUM_ROWS][SGROW_SUBGROUPS][NUM_COLS];
+
+#if defined(INTEL_IP_VERSION) && !defined(SGROW_NOASM)
+
+#define SGROW_DP4A_SLOT(SLOT, AX, AY, AZ, AW) \
+    "dp4a (M1, 16) %" #SLOT "(0,0)<1> 0x0:d qs_b_x(0," #SLOT ")<4;4,0> %" #AX "(0,0)<8;8,1>\n" \
+    "dp4a (M1, 16) %" #SLOT "(0,0)<1> %" #SLOT "(0,0)<8;8,1> qs_b_y(0," #SLOT ")<4;4,0> %" #AY "(0,0)<8;8,1>\n" \
+    "dp4a (M1, 16) %" #SLOT "(0,0)<1> %" #SLOT "(0,0)<8;8,1> qs_b_z(0," #SLOT ")<4;4,0> %" #AZ "(0,0)<8;8,1>\n" \
+    "dp4a (M1, 16) %" #SLOT "(0,0)<1> %" #SLOT "(0,0)<8;8,1> qs_b_w(0," #SLOT ")<4;4,0> %" #AW "(0,0)<8;8,1>\n"
+
+static inline int4 sgrow_gather_dp4a(const int4 qs_b, const int4 qs_a[4]) {
+    int32_t q_sums[4];
+
+//#if USE_LSC
+//            "lsc_load.ugm (M1, 16) qs_b:d32x4 flat[%4.0]:a64\n"
+//#else
+//            "svm_gather4scaled.rgba (M1, 16) 0x0:uq %4.0 qs_b.0\n"
+//#endif
+
+    // int4 is planar in a SIMD16 register: x, y, z, w are 64 bytes apart
+    __asm__("{\n"
+            ".decl qs_b_x v_type=G type=d num_elts=16 align=GRF alias=<%4, 0>\n"
+            ".decl qs_b_y v_type=G type=d num_elts=16 align=GRF alias=<%4, 64>\n"
+            ".decl qs_b_z v_type=G type=d num_elts=16 align=GRF alias=<%4, 128>\n"
+            ".decl qs_b_w v_type=G type=d num_elts=16 align=GRF alias=<%4, 192>\n"
+            SGROW_DP4A_SLOT(0, 5, 6, 7, 8)
+            SGROW_DP4A_SLOT(1, 9, 10, 11, 12)
+            SGROW_DP4A_SLOT(2, 13, 14, 15, 16)
+            SGROW_DP4A_SLOT(3, 17, 18, 19, 20)
+            "}\n"
+            : "=rw"(q_sums[0]), "=rw"(q_sums[1]), "=rw"(q_sums[2]), "=rw"(q_sums[3])
+            : "rw"(qs_b),
+              "rw"(qs_a[0].x), "rw"(qs_a[0].y), "rw"(qs_a[0].z), "rw"(qs_a[0].w),
+              "rw"(qs_a[1].x), "rw"(qs_a[1].y), "rw"(qs_a[1].z), "rw"(qs_a[1].w),
+              "rw"(qs_a[2].x), "rw"(qs_a[2].y), "rw"(qs_a[2].z), "rw"(qs_a[2].w),
+              "rw"(qs_a[3].x), "rw"(qs_a[3].y), "rw"(qs_a[3].z), "rw"(qs_a[3].w));
+
+    return (int4)(q_sums[0], q_sums[1], q_sums[2], q_sums[3]);
+}
+#undef SGROW_DP4A_SLOT
+
+// bit pattern is a half2 (d, s); returns d as float
+static inline float q8_1_widen_half2(float raw) {
+    float d;
+    __asm__("{\n"
+            ".decl h v_type=G type=hf num_elts=32 align=GRF alias=<%1, 0>\n"
+            "mov (M1, 16) %0(0,0)<1> h(0,0)<2;1,0>\n"
+            "}\n"
+            : "=rw"(d)
+            : "rw"(raw));
+    return d;
+}
+
+static inline void sgrow_iter(const __global A_TYPE * weights, const __global B_TYPEV4 * activations,
+                              const mmvec_params p, __local iqk_lut * lut,
+                              FLOAT_TYPE temp[NUM_COLS], const uint32_t first_row, const uint32_t first_col,
+                              const uint32_t a_offset, const uint32_t b_offset) {
+    int4 qs_a[4];
+    char4 a_scales;
+    const uint16_t laneid = (uint16_t)(get_sub_group_local_id());
+    const uint16_t row = laneid & (uint16_t)(3);
+#ifdef DATA_A_IQK_ROW
+    const uint32_t bytes_in_k = IQK_ROW_META_SIZE + (p.ncols / QUANT_K) * IQK_BLOCK_SIZE;
+    const uint32_t a_offset_in_row = IQK_ROW_META_SIZE + (first_col / QUANT_K) * IQK_BLOCK_SIZE;
+    const uint32_t a_row_begin = a_offset + (first_row + row) * bytes_in_k;
+    const float a_blk_scale = iqks_row_scale(weights, a_row_begin);
+#if defined(SG_A_SHAPE_16x4)
+    rm_prepare_a_k16x4_iter(weights, lut, a_row_begin + a_offset_in_row, qs_a, &a_scales);
+#elif defined(SG_A_SHAPE_32x2)
+    rm_prepare_a_k32x2_iter(weights, lut, a_row_begin + a_offset_in_row, qs_a, &a_scales);
+#endif
+#else
+    const uint32_t blocks_in_k = p.ncols / QUANT_K;
+    const uint32_t ib_k = a_offset + (first_row + row) * blocks_in_k + first_col / QUANT_K;
+    const float a_blk_scale = iqk_block_scale(weights + ib_k);
+#if defined(SG_A_SHAPE_16x4)
+    prepare_a_k16x4_iter(weights, lut, ib_k, qs_a, &a_scales);
+#elif defined(SG_A_SHAPE_32x2)
+    prepare_a_k32x2_iter(weights, lut, ib_k, qs_a, &a_scales);
+#endif
+#endif
+
+    const uint32_t b_ib_base = first_col / (QUANT_K_Q8_1 * 4u) + b_offset / 4u;
+    const uint32_t b_blocks_per_col = p.stride_b / (QUANT_K_Q8_1 * 4u);
+    const uint16_t subid = laneid >> 2u;
+    const uint32_t b_ib_lane = b_ib_base + (subid >> 1u);
+#if defined(SG_A_SHAPE_16x4)
+    const uint16_t b_qs_idx = (row << 1u) + (subid & (uint16_t)(1));
+    int32_t scaled_q_sums[NUM_COLS][4];
+#elif defined(SG_A_SHAPE_32x2)
+    const uint16_t b_qs_idx = ((subid & (uint16_t)(1)) << 2u) + row;
+    int32_t scaled_q_sums[NUM_COLS][2];
+#endif
+
+    OPENCL_UNROLL for (uint32_t col = 0; col < NUM_COLS; ++col) {
+        const uint32_t b_block_outer = b_ib_lane + col * b_blocks_per_col;
+        const int4 qs_b = activations[b_block_outer].qs[b_qs_idx];
+#if 1
+        const int4 q_sums = sgrow_gather_dp4a(qs_b, qs_a);
+#else
+        int4 q_sums;
+        OPENCL_UNROLL for (uint32_t slot = 0; slot < 4u; ++slot) {
+            const int4 qs_b_slot = (int4)(quad_broadcast(qs_b.x, slot),
+                                          quad_broadcast(qs_b.y, slot),
+                                          quad_broadcast(qs_b.z, slot),
+                                          quad_broadcast(qs_b.w, slot));
+            q_sums[slot] = dot_4x8packed_ss_int(as_uint(qs_a[slot].x), as_uint(qs_b_slot.x))
+                         + dot_4x8packed_ss_int(as_uint(qs_a[slot].y), as_uint(qs_b_slot.y))
+                         + dot_4x8packed_ss_int(as_uint(qs_a[slot].z), as_uint(qs_b_slot.z))
+                         + dot_4x8packed_ss_int(as_uint(qs_a[slot].w), as_uint(qs_b_slot.w));
+        }
+#endif
+#if defined(SG_A_SHAPE_16x4)
+        scaled_q_sums[col][0] = a_scales[0] * q_sums[0];
+        scaled_q_sums[col][1] = a_scales[1] * q_sums[1];
+        scaled_q_sums[col][2] = a_scales[2] * q_sums[2];
+        scaled_q_sums[col][3] = a_scales[3] * q_sums[3];
+#elif defined(SG_A_SHAPE_32x2)
+        scaled_q_sums[col][0] = a_scales[0] * q_sums[0] + a_scales[1] * q_sums[1];
+        scaled_q_sums[col][1] = a_scales[2] * q_sums[2] + a_scales[3] * q_sums[3];
+#endif
+    }
+
+#if defined(SG_A_SHAPE_16x4)
+
+    // slots 0,2 use SA and slots 1,3 use SB; <8;8,0> at subreg N broadcasts element N of each 8-lane half (one b block per half)
+#define SGROW_MAD_COL(COL, SA, SB, N0, N1, N2, N3) \
+    { \
+    float tmp; \
+    __asm__("mad (M1, 16) %0(0,0)<1> %1(0,0)<1;1,0> %5(0," #N0 ")<8;8,0> 0x0:f\n" \
+            "mad (M1, 16) %0(0,0)<1> %2(0,0)<1;1,0> %6(0," #N1 ")<8;8,0> %0(0,0)<1;1,0>\n" \
+            "mad (M1, 16) %0(0,0)<1> %3(0,0)<1;1,0> %5(0," #N2 ")<8;8,0> %0(0,0)<1;1,0>\n" \
+            "mad (M1, 16) %0(0,0)<1> %4(0,0)<1;1,0> %6(0," #N3 ")<8;8,0> %0(0,0)<1;1,0>\n" \
+            : "+rw"(tmp) \
+            : "rw"((float)(scaled_q_sums[COL][0])), "rw"((float)(scaled_q_sums[COL][1])), \
+              "rw"((float)(scaled_q_sums[COL][2])), "rw"((float)(scaled_q_sums[COL][3])), \
+              "rw"(SA), "rw"(SB)); \
+    temp[COL] += (float)(tmp * a_blk_scale); \
+    }
+
+#if NUM_COLS <= 2
+
+    // each 8-lane half holds (s0c0 s1c0 s2c0 s3c0 s0c1 s1c1 s2c1 s3c1); lanes with col >= NUM_COLS are never used
+    const uint32_t b_block_ds = b_ib_lane + (uint16_t)(subid & (uint16_t)(NUM_COLS - 1)) * b_blocks_per_col;
+    const float b_scale = q8_1_widen_half2(*(const __global float *)(&activations[b_block_ds].ds[row]));
+
+    SGROW_MAD_COL(0, b_scale, b_scale, 0, 1, 2, 3)
+#if NUM_COLS > 1
+    SGROW_MAD_COL(1, b_scale, b_scale, 4, 5, 6, 7)
+#endif
+
+#else
+
+    // each 8-lane half: x = (s0c0 s2c0 s0c1 s2c1 ...), y = (s1c0 s3c0 s1c1 s3c1 ...); lanes with col >= NUM_COLS are never used
+    const uint32_t b_block_ds = b_ib_lane + min((uint16_t)((laneid >> 1) & 0x3), (uint16_t)(NUM_COLS - 1)) * b_blocks_per_col;
+    const float2 b_scales_raw = *(const __global float2 *)(&activations[b_block_ds].ds[(row & (uint16_t)(1)) << 1u]);
+    const float b_scale_x = q8_1_widen_half2(b_scales_raw.x);
+    const float b_scale_y = q8_1_widen_half2(b_scales_raw.y);
+
+    SGROW_MAD_COL(0, b_scale_x, b_scale_y, 0, 0, 1, 1)
+    SGROW_MAD_COL(1, b_scale_x, b_scale_y, 2, 2, 3, 3)
+    SGROW_MAD_COL(2, b_scale_x, b_scale_y, 4, 4, 5, 5)
+#if NUM_COLS > 3
+    SGROW_MAD_COL(3, b_scale_x, b_scale_y, 6, 6, 7, 7)
+#endif
+
+#endif
+#undef SGROW_MAD_COL
+
+#elif defined(SG_A_SHAPE_32x2)
+
+    // tmp = sq0 * SCALE_LO[LO] + sq1 * SCALE_HI[HI]; <4;4,0> at subreg N broadcasts lane N of each quad
+#define SGROW_MAD_COL(COL, SCALE_LO, SCALE_HI, LO, HI) \
+    { \
+    float tmp; \
+    __asm__("mad (M1, 16) %0(0,0)<1> %1(0,0)<1;1,0> %3(0," #LO ")<4;4,0> 0x0:f\n" \
+            "mad (M1, 16) %0(0,0)<1> %2(0,0)<1;1,0> %4(0," #HI ")<4;4,0> %0(0,0)<1;1,0>\n" \
+            : "+rw"(tmp) \
+            : "rw"((float)(scaled_q_sums[COL][0])), "rw"((float)(scaled_q_sums[COL][1])), \
+              "rw"(SCALE_LO), "rw"(SCALE_HI)); \
+    temp[COL] += (float)(tmp * a_blk_scale); \
+    }
+
+#if NUM_COLS <= 2
+
+    // quad lanes hold (scale0 col0, scale0 col1, scale1 col0, scale1 col1); lanes with col >= NUM_COLS are never used
+    const uint32_t b_block_ds = b_ib_lane + (uint16_t)(row & (uint16_t)(NUM_COLS - 1)) * b_blocks_per_col;
+    const float b_scale = q8_1_widen_half2(*(const __global float *)(&activations[b_block_ds].ds[((subid & (uint16_t)(1)) << 1u) + (row >> 1u)]));
+
+    SGROW_MAD_COL(0, b_scale, b_scale, 0, 2)
+#if NUM_COLS > 1
+    SGROW_MAD_COL(1, b_scale, b_scale, 1, 3)
+#endif
+
+#else
+
+    // lane with row == col holds that col's two ds; lanes with row >= NUM_COLS are never used
+    const uint32_t b_block_ds = b_ib_lane + min(row, (uint16_t)(NUM_COLS - 1)) * b_blocks_per_col;
+    const float2 b_scales_raw = *(const __global float2 *)(&activations[b_block_ds].ds[(subid & (uint16_t)(1)) << 1u]);
+    const float2 b_scales = (float2)(q8_1_widen_half2(b_scales_raw.x), q8_1_widen_half2(b_scales_raw.y));
+
+    SGROW_MAD_COL(0, b_scales.x, b_scales.y, 0, 0)
+    SGROW_MAD_COL(1, b_scales.x, b_scales.y, 1, 1)
+    SGROW_MAD_COL(2, b_scales.x, b_scales.y, 2, 2)
+#if NUM_COLS > 3
+    SGROW_MAD_COL(3, b_scales.x, b_scales.y, 3, 3)
+#endif
+
+#endif
+#undef SGROW_MAD_COL
+
+#endif
+}
+
+#else
+
+static inline void sgrow_iter(const __global A_TYPE * weights, const __global B_TYPEV4 * activations,
+                              const mmvec_params p, __local iqk_lut * lut,
+                              FLOAT_TYPE temp[NUM_COLS], const uint32_t first_row, const uint32_t first_col,
+                              const uint32_t a_offset, const uint32_t b_offset) {
+    int4 qs_a[4];
+    char4 a_scales;
+    const uint16_t laneid = (uint16_t)(get_sub_group_local_id());
+    const uint16_t row = laneid & (uint16_t)(3);
+#ifdef DATA_A_IQK_ROW
+    const uint32_t bytes_in_k = IQK_ROW_META_SIZE + (p.ncols / QUANT_K) * IQK_BLOCK_SIZE;
+    const uint32_t a_offset_in_row = IQK_ROW_META_SIZE + (first_col / QUANT_K) * IQK_BLOCK_SIZE;
+    const uint32_t a_row_begin = a_offset + (first_row + row) * bytes_in_k;
+    const float a_blk_scale = iqks_row_scale(weights, a_row_begin);
+#if defined(SG_A_SHAPE_16x4)
+    rm_prepare_a_k16x4_iter_shifted(weights, lut, a_row_begin + a_offset_in_row, qs_a, &a_scales);
+#elif defined(SG_A_SHAPE_32x2)
+    rm_prepare_a_k32x2_iter_shifted(weights, lut, a_row_begin + a_offset_in_row, qs_a, &a_scales);
+#endif
+#else
+    const uint32_t blocks_in_k = p.ncols / QUANT_K;
+    const uint32_t ib_k = a_offset + (first_row + row) * blocks_in_k + first_col / QUANT_K;
+    const float a_blk_scale = iqk_block_scale(weights + ib_k);
+#if defined(SG_A_SHAPE_16x4)
+    prepare_a_k16x4_iter_shifted(weights, lut, ib_k, qs_a, &a_scales);
+#elif defined(SG_A_SHAPE_32x2)
+    prepare_a_k32x2_iter_shifted(weights, lut, ib_k, qs_a, &a_scales);
+#endif
+#endif
+#if defined(SG_A_SHAPE_16x4)
+    const uint32_t as4 = as_uint(a_scales);
+    const uint32_t as4_swap8 = ((as4 << 8) & 0xff00ff00u) | ((as4 >> 8) & 0x00ff00ffu);
+    const ushort2 as2_pair = as_ushort2((bool)(laneid & (uint16_t)(1)) ? as4_swap8 : as4);
+    const char4 a_scales_shift = as_char4(as_uint(
+        (bool)(laneid & (uint16_t)(2)) ? as2_pair.yx : as2_pair));
+    //char4 a_scales_shift = (bool)(laneid & (ushort)(1)) ? a_scales.yxwz : a_scales;
+    //a_scales_shift = (bool)(laneid & (ushort)(2)) ? a_scales_shift.zwxy : a_scales_shift;
+#elif defined(SG_A_SHAPE_32x2)
+#ifdef SG_A_SCALE_SHIFTED
+    const char4 a_scales_shift = a_scales;
+#else
+    const uint32_t as4 = as_uint(a_scales);
+    const uint32_t as4_swap8 = ((as4 << 8) & 0xff00ff00u) | ((as4 >> 8) & 0x00ff00ffu);
+    const ushort2 as2_pair = as_ushort2((bool)(laneid & (uint16_t)(1)) ? as4_swap8 : as4);
+    const char4 a_scales_shift = as_char4(as_uint(
+        (bool)(laneid & (uint16_t)(2)) ? as2_pair.yx : as2_pair));
+    //char4 a_scales_shift = (bool)(laneid & (ushort)(1)) ? a_scales.yxwz : a_scales;
+    //a_scales_shift = (bool)(laneid & (ushort)(2)) ? a_scales_shift.zwxy : a_scales_shift;
+#endif
+#endif
+    const uint32_t b_ib_base = first_col / (QUANT_K_Q8_1 * 4u) + b_offset / 4u;
+    const uint32_t b_blocks_per_col = p.stride_b / (QUANT_K_Q8_1 * 4u);
+    const uint16_t subid = laneid >> 2u;
+    const uint32_t b_ib_lane = b_ib_base + (subid >> 1u);
+#if defined(SG_A_SHAPE_16x4)
+    const uint16_t b_qs_idx = (row << (uint16_t)(1)) + (subid & (uint16_t)(1));
+#elif defined(SG_A_SHAPE_32x2)
+    const uint16_t b_qs_idx = ((subid & (uint16_t)(1)) << 2u) + row;
+#endif
+
+    OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) {
+        const uint32_t b_block_outer = b_ib_lane + j * b_blocks_per_col;
+        const int4 qs_b = activations[b_block_outer].qs[b_qs_idx];
+        const float b_scale = (float)(activations[b_block_outer].ds[b_qs_idx >> 1u].x);
+
+#if defined(SG_A_SHAPE_32x2)
+        const float b_scale_v = sub_group_shuffle_xor(b_scale, 2u);
+#endif
+
+        float tmp = 0;
+
+        OPENCL_UNROLL for (uint32_t slot = 0; slot < 4u; ++slot) {
+            const int4 qs_b_slot = slot == 0u ? qs_b : shuffle_xor_int4(qs_b, slot);
+#if defined(SG_A_SHAPE_16x4)
+            const float b_scale_slot = sub_group_shuffle_xor(b_scale, slot);
+#elif defined(SG_A_SHAPE_32x2)
+            const float b_scale_slot = (slot & 2u) ? b_scale_v : b_scale;
+#endif
+            const int32_t q_sum = dot_4x8packed_ss_int(as_uint(qs_a[slot].x), as_uint(qs_b_slot.x))
+                                + dot_4x8packed_ss_int(as_uint(qs_a[slot].y), as_uint(qs_b_slot.y))
+                                + dot_4x8packed_ss_int(as_uint(qs_a[slot].z), as_uint(qs_b_slot.z))
+                                + dot_4x8packed_ss_int(as_uint(qs_a[slot].w), as_uint(qs_b_slot.w));
+            const int32_t scaled_q_sum = a_scales_shift[slot] * q_sum;
+            tmp += (float)(b_scale_slot * (float)(scaled_q_sum));
+        }
+
+        temp[j] += (float)(tmp * a_blk_scale);
+    }
+}
+
+#endif
+
+static inline void write_sgrow_result(__global D_TYPE * output, const __global D_TYPE * fuse0,
+                                      const __global D_TYPE * fuse1, const mmvec_params p,
+#ifdef MUL_MAT_ID
+                                      const uint32_t expert_id, const bool expert_skip,
+#endif
+                                      const FLOAT_TYPE temp[NUM_COLS], const uint32_t d_offset,
+                                      const uint32_t first_row, const uint16_t row) {
+    OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) {
+        FLOAT_TYPE result = temp[j];
+#ifdef MUL_MAT_ID
+        if (expert_skip) {
+            result = (float)(0);
+        } else {
+            APPLY_WEIGHT_SCALE(result, first_row + row);
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                result += (float)(fuse0[expert_id*p.stride_d + first_row + row]);
+            }
+        }
+        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+            const uint32_t expert_i0 = get_global_id(1);
+            result *= (float)(fuse0[expert_i0]);
+        }
+        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+            const uint32_t expert_i0 = get_global_id(1);
+            result *= (float)(fuse1[expert_i0]);
+        }
+#else
+        APPLY_WEIGHT_SCALE(result, first_row + row);
+        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+            result += (float)(fuse0[j*p.stride_d + d_offset + first_row + row]);
+        }
+        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+            result += (float)(fuse1[j*p.stride_d + d_offset + first_row + row]);
+        }
+#endif
+        output[j*p.stride_d + d_offset + first_row + row] = (D_TYPE) result;
+    }
+}
+
+static inline void reduce_sgrow(__global D_TYPE * output, const __global D_TYPE * fuse0,
+                                const __global D_TYPE * fuse1, const mmvec_params params,
+#ifdef MUL_MAT_ID
+                                const uint32_t expert_id, const bool expert_skip,
+#endif
+                                __local sgrow_scratch * scratch, const FLOAT_TYPE temp[NUM_COLS],
+                                const uint32_t d_offset, const uint32_t first_row) {
+    const uint16_t laneid = (uint16_t)(get_sub_group_local_id());
+    const uint16_t row = laneid >> (uint16_t)(2);
+    const uint16_t subid = laneid & (uint16_t)(3);
+    FLOAT_TYPE reduced[NUM_COLS];
+
+    OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) {
+        reduced[j] = clustered_add4(temp[j]);
+    }
+#if SGROW_SUBGROUPS > 1
+    if (get_sub_group_id() > 0 && subid == 0) {
+        OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) {
+            (*scratch)[row][get_sub_group_id() - 1u][j] = reduced[j];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (get_sub_group_id() == 0) {
+        OPENCL_UNROLL for (uint16_t i = (uint16_t)(0); i < (uint16_t)(SGROW_SUBGROUPS - 1); i += (uint16_t)(4)) {
+            FLOAT_TYPE others[NUM_COLS];
+            OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) others[j] = (float)(0);
+            const uint16_t sg_offset = i + subid;
+            if (sg_offset < SGROW_SUBGROUPS - 1) {
+                OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) {
+                    others[j] = (*scratch)[row][sg_offset][j];
+                }
+            }
+            OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) {
+                reduced[j] += clustered_add4(others[j]);
+            }
+        }
+        if (subid == 0) {
+            write_sgrow_result(output, fuse0, fuse1, params,
+#ifdef MUL_MAT_ID
+                               expert_id, expert_skip,
+#endif
+                               reduced, d_offset, first_row, row);
+        }
+    }
+#else
+    if (subid == 0) {
+        write_sgrow_result(output, fuse0, fuse1, params,
+    #ifdef MUL_MAT_ID
+                   expert_id, expert_skip,
+    #endif
+                   reduced, d_offset, first_row, row);
+    }
+#endif
+}
+
+static inline void compute_outputs(const __global A_TYPE * weights, const __global B_TYPEV4 * activations,
+                                   __global D_TYPE * output, const __global D_TYPE * fuse0, const __global D_TYPE * fuse1,
+#ifdef MUL_MAT_ID
+                                   const __global int32_t * ids,
+#endif
+                                   const mmvec_params params, __local iqk_lut * lut,
+                                   __local sgrow_scratch * scratch, const uint32_t first_row) {
+    uint32_t a_offset;
+    uint32_t b_offset;
+    uint32_t d_offset;
+#ifdef MUL_MAT_ID
+    const uint32_t expert_i0 = get_group_id(1);
+    const int32_t expert = ids[expert_i0 + params.expert_i1 * params.nbi1];
+    const bool expert_skip = expert < 0 || (uint32_t) expert >= params.num_experts;
+    const uint32_t expert_id = expert_skip ? 0u : (uint32_t) expert;
+    get_offsets(params, expert_id, &a_offset, &b_offset, &d_offset);
+#else
+    get_offsets(params, &a_offset, &b_offset, &d_offset);
+#endif
+    b_offset /= QUANT_K_Q8_1;
+
+    FLOAT_TYPE temp[NUM_COLS];
+
+    OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) {
+        temp[j] = (float)(0.0f);
+    }
+
+    const uint16_t subgroup_work = (uint16_t)(QUANT_K);
+    const uint16_t col_stride = subgroup_work * (uint16_t)(SGROW_SUBGROUPS);
+    const uint16_t subgroup_id = (uint16_t)(get_sub_group_id());
+    uint32_t first_col = subgroup_id * subgroup_work;
+    uint32_t num_iters = first_col < params.ncols ?
+        (params.ncols - first_col + col_stride - 1u) / col_stride : 0u;
+
+    while (num_iters >= 2u) {
+        sgrow_iter(weights, activations, params, lut, temp, first_row, first_col, a_offset, b_offset);
+        first_col += col_stride;
+        sgrow_iter(weights, activations, params, lut, temp, first_row, first_col, a_offset, b_offset);
+        first_col += col_stride;
+        num_iters -= 2u;
+    }
+    if (num_iters > 0u) {
+        sgrow_iter(weights, activations, params, lut, temp, first_row, first_col, a_offset, b_offset);
+    }
+
+    const uint16_t laneid = (uint16_t)(get_sub_group_local_id());
+    const uint16_t shuffle_lane = (laneid & (uint16_t)(3)) * (uint16_t)(4) + (laneid >> (uint16_t)(2));
+    OPENCL_UNROLL for (uint32_t j = 0; j < NUM_COLS; ++j) {
+        temp[j] = sub_group_shuffle(temp[j], shuffle_lane);
+    }
+
+    reduce_sgrow(output, fuse0, fuse1, params,
+#ifdef MUL_MAT_ID
+                 expert_id, expert_skip,
+#endif
+                 scratch, temp, d_offset, first_row);
+}
+
+__attribute__((intel_reqd_sub_group_size(SGROW_SUBGROUP_SIZE)))
+__attribute__((reqd_work_group_size(BLOCK_SIZE, 1, 1)))
+__kernel void mul_mat_vec_sgrow_iqk(MMVEC_KERNEL_ARGS) {
+    __local iqk_lut lut[IQK_LUT_SIZE];
+    __local sgrow_scratch scratch;
+    const uint32_t first_row = NUM_ROWS * (get_group_id(0) + get_num_groups(0) * get_group_id(2));
+
+#if defined(DATA_A_IQ2_K) || defined(DATA_A_IQ2_KS)
+    init_iq2k_table(lut);
+#elif defined(DATA_A_IQ2_KL)
+    init_iq2kl_table(lut);
+#elif defined(DATA_A_IQ3_K) || defined(DATA_A_IQ3_KS)
+    init_iq3k_table(lut);
+#elif defined(DATA_A_IQ4_K) || defined(DATA_A_IQ4_KSS) || defined(DATA_A_IQ4_KS)
+    init_iq4k_table(lut);
+#elif defined(DATA_A_IQ5_K) || defined(DATA_A_IQ5_KS)
+    init_iq5k_table(lut);
+#elif defined(NEEDS_INIT_IQ_SHMEM)
+    init_iq_shmem(lut);
+#endif
+
+    if (first_row >= params.stride_d) {
+        return;
+    }
+    weights = (const __global A_TYPE *) ((const __global uchar *) weights + offsets.weights);
+    output = (__global D_TYPE *) ((__global uchar *) output + offsets.output);
+    if (offsets.fuse0) {
+        fuse0 = (const __global D_TYPE *) ((const __global uchar *) fuse0 + offsets.fuse0);
+    }
+    if (offsets.fuse1) {
+        fuse1 = (const __global D_TYPE *) ((const __global uchar *) fuse1 + offsets.fuse1);
+    }
+#ifdef MUL_MAT_ID
+    ids = (const __global int32_t *) ((const __global uchar *) ids + offsets.ids);
+#endif
+    compute_outputs(weights, activations, output, fuse0, fuse1,
+#ifdef MUL_MAT_ID
+                    ids,
+#endif
+                    params, lut, &scratch, first_row);
+}

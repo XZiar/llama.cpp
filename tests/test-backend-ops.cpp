@@ -15836,6 +15836,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16,  i, 256, {1,  1}, {1, 1}));
         }
     }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ2_KS, GGML_TYPE_F32, 16, 3, 1280, {2, 2}, {2, 2}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 2, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_K, GGML_TYPE_F32, 4, 2, true, 16, 3, 1280, 0, true, true, 2, true));
     for (ggml_type type_a : il_types) {
         for (int i = 1; i < 12; ++i) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16,  i, 256, {1,  1}, {1, 1}));

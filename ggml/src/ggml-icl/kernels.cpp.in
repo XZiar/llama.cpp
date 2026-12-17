@@ -1,0 +1,11 @@
+#include <functional>
+#include <map>
+#include <string_view>
+
+const std::map<std::string_view, std::string_view, std::less<>> & get_kernels() {
+    static const auto map = []() {
+        std::map<std::string_view, std::string_view, std::less<>> kernels;
+@GGML_ICL_KERNEL_ENTRIES@        return kernels;
+    }();
+    return map;
+}

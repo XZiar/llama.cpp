@@ -275,6 +275,7 @@ option(GGML_OPENCL_USE_ADRENO_BIN_KERNELS   "ggml: load the Adreno binary kernel
 option(GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH "ggml: fetch the Adreno binary kernel library"    ON)
 set   (GGML_OPENCL_TARGET_VERSION "300" CACHE STRING
                                             "ggml: OpenCL API version to target")
+option(GGML_ICL                             "ggml: use experimental OpenCL integrated GPU backend" OFF)
 
 option(GGML_HEXAGON                         "ggml: enable Hexagon backend"                    OFF)
 option(GGML_HEXAGON_STUB                    "ggml: build Hexagon backend with stubbed HTP/FastRPC (no Hexagon SDK)" OFF)
@@ -350,6 +351,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-webgpu.h
     include/ggml-zendnn.h
     include/ggml-iqk.h
+    include/ggml-icl.h
     include/ggml-openvino.h
     include/gguf.h)
 
